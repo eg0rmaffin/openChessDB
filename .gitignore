@@ -1,0 +1,9 @@
+# env/секреты
+.env
+*.env
+# системный мусор
+.DS_Store
+Thumbs.db
+# кеши питона
+__pycache__/
+*.pyc

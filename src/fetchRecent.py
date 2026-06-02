@@ -3,8 +3,8 @@
 
 # ingest-only: без PGN, только метаданные игр в SQLite + пассивный snowball
 
-import os, sys, time, argparse, sqlite3, pathlib, json
-from datetime import datetime, timedelta
+import os, sys, time, argparse, sqlite3, pathlib, json, random
+from datetime import timedelta
 from typing import Optional, Dict, Any
 import requests
 from dotenv import load_dotenv
@@ -30,7 +30,6 @@ def insert_game(cur: sqlite3.Cursor, g: Dict[str, Any], source: str) -> bool:
     gid = g.get("id")
     if not gid:
         return False
-
     perf = g.get("perf")
     rated = 1 if g.get("rated") else 0
     players = g.get("players", {}) or {}
@@ -94,6 +93,23 @@ def upsert_player(cur: sqlite3.Cursor, username: str, discovered_by: str,
         """, (new_last, new_peak, ts, u))
         return "update"
 
+def bump_next_since(cur: sqlite3.Cursor, username: str, new_since_ms: int, last_game_ms: Optional[int]):
+    u = username.lower()
+    ts = now_ms()
+    if last_game_ms is not None:
+        cur.execute("""
+          UPDATE players
+          SET next_since_ms=?, last_seen_ms=CASE
+               WHEN last_seen_ms IS NULL THEN ?
+               WHEN last_seen_ms < ? THEN ?
+               ELSE last_seen_ms END,
+              updated_ms=?
+          WHERE username=?
+        """, (new_since_ms, last_game_ms, last_game_ms, last_game_ms, ts, u))
+    else:
+        cur.execute("""UPDATE players SET next_since_ms=?, updated_ms=? WHERE username=?""",
+                    (new_since_ms, ts, u))
+
 # ---------- HTTP ----------
 def build_retrying_session() -> requests.Session:
     s = requests.Session()
@@ -106,6 +122,11 @@ def build_retrying_session() -> requests.Session:
     s.mount("https://", HTTPAdapter(max_retries=retry))
     return s
 
+def _jitter_sleep(ms: int):
+    # +-30% джиттер, чтобы не попадать в «резонанс» с лимитами
+    j = ms + int(random.uniform(-0.3, 0.3) * ms)
+    time.sleep(max(0, j) / 1000.0)
+
 def ndjson_stream_user_games(
     session: requests.Session,
     token: str,
@@ -114,9 +135,7 @@ def ndjson_stream_user_games(
     max_games: int,
     sleep_ms: int,
 ):
-    """
-    Инджест без PGN: просим только метаданные, moves=false, pgnInJson не запрашиваем.
-    """
+    # Инджест без PGN: только метаданные
     params = {
         "perfType": "rapid",
         "rated": "true",
@@ -132,13 +151,15 @@ def ndjson_stream_user_games(
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/x-ndjson",
-        "User-Agent": "openChessBase-ingest/1.0"
+        "User-Agent": "openChessBase-ingest/1.1",
+        "Connection": "close",
     }
     url = USER_GAMES_URL_TPL.format(username=username)
 
-    time.sleep(sleep_ms / 1000.0)
+    _jitter_sleep(sleep_ms)
 
-    with session.get(url, headers=headers, params=params, stream=True, timeout=60) as r:
+    # Раздельные таймауты: (connect, read) — меньше «залипаний»
+    with session.get(url, headers=headers, params=params, stream=True, timeout=(10, 20)) as r:
         r.raise_for_status()
         for raw in r.iter_lines(decode_unicode=False):
             if not raw:
@@ -183,17 +204,22 @@ def main():
         sys.exit(1)
 
     ap = argparse.ArgumentParser(description="INGEST ONLY: rapid+rated metadata → SQLite (no PGN)")
-    ap.add_argument("--mode", choices=["latestN", "window"], default="latestN",
-                    help="latestN: take last N games per player (no since); window: lookback window")
-    ap.add_argument("--perUserMax", type=int, default=50, help="N games per player when mode=latestN")
-    ap.add_argument("--days", type=int, default=14, help="lookback window if mode=window or cursor empty")
-    ap.add_argument("--capPlayers", type=int, default=400, help="max players to process per run")
-    ap.add_argument("--sleepMs", type=int, default=800, help="throttle between users (ms)")
-    ap.add_argument("--minElo", type=int, default=2200, help="rating threshold (rapid, at game time)")
-    ap.add_argument("--bothSides", action="store_true", help="require both players >= minElo (default: any side)")
-    ap.add_argument("--excludeBots", action="store_true", help="skip games with BOT side")
+    ap.add_argument("--mode", choices=["latestN", "window"], default="window",
+                    help="latestN: брать N последних; window: ходить по курсору next_since_ms")
+    ap.add_argument("--perUserMax", type=int, default=80, help="кап по вставкам на пользователя")
+    ap.add_argument("--days", type=int, default=30, help="lookback window если курсор пуст")
+    ap.add_argument("--fallbackDays", type=int, default=90, help="шире окно, если в основном окне пусто")
+    ap.add_argument("--capPlayers", type=int, default=1000, help="сколько игроков обработать за прогон")
+    ap.add_argument("--sleepMs", type=int, default=700, help="троттлинг между пользователями (мс)")
+    ap.add_argument("--minElo", type=int, default=2200, help="порог рейтинга на момент партии")
+    ap.add_argument("--bothSides", action="store_true", help="требовать >=minElo у обоих")
+    ap.add_argument("--excludeBots", action="store_true", help="пропускать игры с BOT")
+    ap.add_argument("--orderBy", choices=["cursor","recent","random"], default="cursor",
+                    help="cursor=по next_since_ms; recent=по последней активности; random=случайно")
     ap.add_argument("--passiveSnowballCap", type=int, default=1000,
-                    help="max newly upserted players (>=minElo) discovered passively during ingest; 0 disables")
+                    help="лимит новых игроков из пассивного снежного кома (0=off)")
+    ap.add_argument("--advanceOnEmpty", action="store_true", default=True)
+    ap.add_argument("--no-advanceOnEmpty", dest="advanceOnEmpty", action="store_false")
     args = ap.parse_args()
 
     session = build_retrying_session()
@@ -203,7 +229,7 @@ def main():
 
     print("== ingest_recent start ==")
     print(f"mode={args.mode} | perUserMax={args.perUserMax} | minElo={args.minElo} | bothSides={bool(args.bothSides)}")
-    print(f"capPlayers={args.capPlayers} | sleepMs={args.sleepMs} | excludeBots={bool(args.excludeBots)}")
+    print(f"capPlayers={args.capPlayers} | sleepMs={args.sleepMs} | excludeBots={bool(args.excludeBots)} | orderBy={args.orderBy}")
 
     processed_players = 0
     total_seen = 0
@@ -215,82 +241,142 @@ def main():
     with open_db() as conn:
         cur = conn.cursor()
 
-        # активные игроки (самые свежие сначала)
-        cur.execute("""
-            SELECT username, COALESCE(next_since_ms, ?) AS since_ms
-            FROM players
-            WHERE active = 1
-            ORDER BY COALESCE(last_seen_ms, 0) DESC, updated_ms DESC
-            LIMIT ?
-        """, (window_since, args.capPlayers))
+        # планировщик
+        if args.orderBy == "cursor":
+            cur.execute("""
+                SELECT username, COALESCE(next_since_ms, ?) AS since_ms
+                FROM players
+                WHERE active = 1
+                ORDER BY since_ms ASC, updated_ms ASC
+                LIMIT ?
+            """, (window_since, args.capPlayers))
+        elif args.orderBy == "recent":
+            cur.execute("""
+                SELECT username, COALESCE(next_since_ms, ?) AS since_ms
+                FROM players
+                WHERE active = 1
+                ORDER BY COALESCE(last_seen_ms,0) DESC, updated_ms DESC
+                LIMIT ?
+            """, (window_since, args.capPlayers))
+        else:  # random
+            cur.execute("""
+                SELECT username, COALESCE(next_since_ms, ?) AS since_ms
+                FROM players
+                WHERE active = 1
+                ORDER BY RANDOM()
+                LIMIT ?
+            """, (window_since, args.capPlayers))
+
         rows = cur.fetchall()
 
         for idx, (username, since_ms_from_db) in enumerate(rows, start=1):
             username = username.lower()
+
+            # вычисляем курсор запроса
             if args.mode == "latestN":
+                # просим у API не слишком мало и не слишком много
                 since_for_req = None
-                per_user_max = args.perUserMax
+                api_max = min(max(args.perUserMax * 4, args.perUserMax), 120)
             else:
                 since_for_req = int(since_ms_from_db or window_since)
-                per_user_max = 1000
+                api_max = 1000
 
-            print(f"[{idx}/{len(rows)}] user={username} mode={args.mode} since={since_for_req} perUserMax={per_user_max}")
+            print(f"[{idx}/{len(rows)}] user={username} mode={args.mode} since={since_for_req} apiMax={api_max}")
             inserted_for_user = 0
             seen_for_user = 0
-            last_game_ms = None
+            any_seen_ts = None  # последний timestamp ЛЮБОЙ увиденной игры
 
-            try:
-                for game in ndjson_stream_user_games(
-                    session=session, token=token, username=username,
-                    since_ms=since_for_req, max_games=per_user_max, sleep_ms=args.sleepMs
-                ):
-                    if not accept_by_elo(game, args.minElo, args.bothSides, args.excludeBots):
-                        continue
+            def try_fetch(since_val: Optional[int], label: str):
+                nonlocal inserted_for_user, seen_for_user, any_seen_ts, total_dupe_skipped, snowball_new, snowball_upd
+                try:
+                    for game in ndjson_stream_user_games(
+                        session=session, token=token, username=username,
+                        since_ms=since_val, max_games=api_max, sleep_ms=args.sleepMs
+                    ):
+                        # запоминаем ts любой увиденной игры (даже если отфильтровали по Эло)
+                        ts = game.get("lastMoveAt") or game.get("createdAt")
+                        try:
+                            ts = int(ts) if ts is not None else None
+                        except Exception:
+                            ts = None
+                        if ts:
+                            any_seen_ts = max(any_seen_ts or 0, ts)
 
-                    new_row = insert_game(cur, game, source="ingest latestN" if args.mode=="latestN" else "ingest window")
-                    if new_row:
-                        inserted_for_user += 1
+                        # фильтр по рейтингу
+                        if not accept_by_elo(game, args.minElo, args.bothSides, args.excludeBots):
+                            seen_for_user += 1
+                            if args.mode != "latestN" and inserted_for_user >= args.perUserMax:
+                                break
+                            continue
+
+                        # вставка
+                        new_row = insert_game(cur, game, source=f"ingest {label}")
+                        if new_row:
+                            inserted_for_user += 1
+                        else:
+                            total_dupe_skipped += 1
+
+                        # пассивный snowball
+                        if args.passiveSnowballCap != 0 and snowball_new < args.passiveSnowballCap:
+                            players = game.get("players", {}) or {}
+                            for side_key in ("white", "black"):
+                                side = players.get(side_key, {})
+                                user = (side.get("user") or {})
+                                name = (user.get("id") or user.get("name"))
+                                elo  = side.get("rating")
+                                if name and isinstance(elo, int) and elo >= args.minElo:
+                                    res = upsert_player(cur, name, "snowball", any_seen_ts, window_since, elo_at_game=elo)
+                                    if res == "insert":
+                                        snowball_new += 1
+                                    else:
+                                        snowball_upd += 1
+
+                        seen_for_user += 1
+
+                        # локальный кап по вставкам
+                        if inserted_for_user >= args.perUserMax:
+                            break
+
+                except requests.HTTPError as he:
+                    if he.response is not None and he.response.status_code == 429:
+                        print(f"  ! 429 for {username}, backoff 5s…", file=sys.stderr)
+                        conn.commit(); time.sleep(5)
+                    elif he.response is not None and he.response.status_code == 404:
+                        # профиль удалён/переименован — выключаем этого игрока
+                        print(f"  ! 404 {username} — deactivating", file=sys.stderr)
+                        cur.execute("UPDATE players SET active=0, updated_ms=? WHERE username=?", (now_ms(), username))
+                        conn.commit()
                     else:
-                        total_dupe_skipped += 1
+                        print(f"  ! HTTP error for {username}: {he}", file=sys.stderr); conn.commit()
+                except Exception as e:
+                    print(f"  ! error for {username}: {e}", file=sys.stderr); conn.commit()
 
-                    ts = game.get("lastMoveAt") or game.get("createdAt")
-                    try:
-                        ts = int(ts) if ts is not None else None
-                    except Exception:
-                        ts = None
-                    if ts:
-                        last_game_ms = max(last_game_ms or 0, ts)
+            # основной проход
+            try_fetch(since_for_req, "window" if args.mode=="window" else "latestN")
 
-                    # пассивный snowball
-                    if args.passiveSnowballCap != 0 and snowball_new < args.passiveSnowballCap:
-                        players = game.get("players", {}) or {}
-                        for side_key in ("white", "black"):
-                            side = players.get(side_key, {})
-                            user = (side.get("user") or {})
-                            name = (user.get("id") or user.get("name"))
-                            elo  = side.get("rating")
-                            if name and isinstance(elo, int) and elo >= args.minElo:
-                                res = upsert_player(cur, name, "snowball", last_game_ms, window_since, elo_at_game=elo)
-                                if res == "insert":
-                                    snowball_new += 1
-                                else:
-                                    snowball_upd += 1
+            # fallback, если совсем пусто (только в режиме window)
+            if seen_for_user == 0 and args.mode == "window" and args.fallbackDays > 0:
+                fb_since = now_ms() - int(timedelta(days=args.fallbackDays).total_seconds() * 1000)
+                print(f"  ↪ no games in {args.days}d, fallback {args.fallbackDays}d …")
+                try_fetch(fb_since, "fallback")
 
-                    seen_for_user += 1
+            # апдейтим курсоры/последнюю активность
+            bump_player_seen(cur, username, any_seen_ts)
 
-                bump_player_seen(cur, username, last_game_ms)
-                conn.commit()
-
-            except requests.HTTPError as he:
-                if he.response is not None and he.response.status_code == 429:
-                    print(f"  ! 429 for {username}, backoff 5s…", file=sys.stderr)
-                    conn.commit(); time.sleep(5)
+            # двигаем next_since:
+            if args.mode == "latestN":
+                # в latestN курсор не важен, но чтобы не циклилось — подвинем к now
+                ns = now_ms()
+            else:
+                if any_seen_ts:
+                    ns = any_seen_ts + 1
                 else:
-                    print(f"  ! HTTP error for {username}: {he}", file=sys.stderr); conn.commit()
-            except Exception as e:
-                print(f"  ! error for {username}: {e}", file=sys.stderr); conn.commit()
+                    ns = now_ms() if args.advanceOnEmpty else (since_for_req or window_since)
+            bump_next_since(cur, username, ns, any_seen_ts)
 
-            print(f"  ✓ seen={seen_for_user}, inserted={inserted_for_user}")
+            conn.commit()
+
+            print(f"  ✓ seen={seen_for_user}, inserted={inserted_for_user}, last_ts={any_seen_ts}")
             processed_players += 1
             total_seen += seen_for_user
             total_inserted += inserted_for_user
